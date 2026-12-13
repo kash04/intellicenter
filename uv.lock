@@ -1185,7 +1185,7 @@ wheels = [
 
 [[package]]
 name = "intellicenter"
-version = "3.13.2"
+version = "3.13.2-alerts.1"
 source = { virtual = "." }
 dependencies = [
     { name = "homeassistant" },

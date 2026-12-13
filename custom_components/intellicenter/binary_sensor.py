@@ -6,6 +6,8 @@ This module provides binary sensor entities for:
 - Schedule status
 - Pump status
 - IntelliChem alarm indicators (diagnostic)
+- IntelliChlor problem flags (diagnostic)
+- Any active controller alert (diagnostic)
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from pyintellicenter import (
     LOTMP_ATTR,
     ORPHI_ATTR,
     ORPLO_ATTR,
+    PARENT_ATTR,
     PHHI_ATTR,
     PHLO_ATTR,
     PUMP_STATUS_ON,
@@ -63,7 +66,21 @@ from . import (
     async_setup_pool_entities,
     protocol_on_off,
 )
-from .const import CHEM_CONTROLLER_SUBTYPE, DNTSTP_ATTR, DOMAIN, SINGLE_ATTR
+from .alerts import active_alerts, alert_state_attributes, alerts_for_parent
+from .const import (
+    CHEM_CONTROLLER_SUBTYPE,
+    CHLORINATOR_PROBLEM_ATTRS,
+    CHLORINATOR_SUBTYPE,
+    CLEAN_ATTR,
+    COMERR_ATTR,
+    CUTOFF_ATTR,
+    DNTSTP_ATTR,
+    DOMAIN,
+    SALTLO_ATTR,
+    SINGLE_ATTR,
+    STATUS_OBJECT_TYPE,
+    VERYLO_ATTR,
+)
 from .coordinator import IntelliCenterCoordinator
 from .sensor import normalize_system_mode
 
@@ -73,6 +90,17 @@ _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
 
 _CHEM_ALERT_ENTITY_KEY = "CHEM_ALERT"
+_CHLOR_ALERT_ENTITY_KEY = "CHLOR_ALERT"
+
+# (attribute, label, icon). Only flags the panel reports as ON/OFF on an
+# IntelliChlor are created. No Flow is a STATUS alert, not a flag.
+_CHLORINATOR_PROBLEMS: tuple[tuple[str, str, str], ...] = (
+    (COMERR_ATTR, "Communication Lost", "mdi:lan-disconnect"),
+    (SALTLO_ATTR, "Low Salt", "mdi:alert-minus-outline"),
+    (VERYLO_ATTR, "Very Low Salt", "mdi:alert-octagon-outline"),
+    (CUTOFF_ATTR, "Cold Water Cutoff", "mdi:thermometer-low"),
+    (CLEAN_ATTR, "Clean Cell", "mdi:filter-remove-outline"),
+)
 
 
 def _build_entities(
@@ -80,6 +108,7 @@ def _build_entities(
 ) -> list[
     PoolBinarySensor
     | ChemAlertBinarySensor
+    | ChlorinatorAlertBinarySensor
     | FirmwareUpdateBinarySensor
     | HeaterBinarySensor
     | PumpBinarySensor
@@ -90,6 +119,7 @@ def _build_entities(
     sensors: list[
         PoolBinarySensor
         | ChemAlertBinarySensor
+        | ChlorinatorAlertBinarySensor
         | FirmwareUpdateBinarySensor
         | HeaterBinarySensor
         | PumpBinarySensor
@@ -175,6 +205,24 @@ def _build_entities(
                         entity_category=EntityCategory.DIAGNOSTIC,
                     )
                 )
+        elif obj.objtype == CHEM_TYPE and obj.subtype == CHLORINATOR_SUBTYPE:
+            reported = _reported_chlorinator_problems(obj)
+            if reported:
+                sensors.append(ChlorinatorAlertBinarySensor(coordinator, obj))
+            for attribute, label, icon in _CHLORINATOR_PROBLEMS:
+                if attribute not in reported:
+                    continue
+                sensors.append(
+                    PoolBinarySensor(
+                        coordinator,
+                        obj,
+                        attribute_key=attribute,
+                        name=f"+ ({label})",
+                        icon=icon,
+                        device_class=BinarySensorDeviceClass.PROBLEM,
+                        entity_category=EntityCategory.DIAGNOSTIC,
+                    )
+                )
         elif obj.objtype == SYSTEM_TYPE:
             sensors.append(FirmwareUpdateBinarySensor(coordinator, obj))
             if SERVICE_ATTR in obj.attribute_keys:
@@ -191,8 +239,22 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Load pool binary sensors based on a config entry."""
-    async_add_entities([ConnectionBinarySensor(entry.runtime_data)])
+    async_add_entities(
+        [
+            ConnectionBinarySensor(entry.runtime_data),
+            AnyAlertBinarySensor(entry.runtime_data),
+        ]
+    )
     async_setup_pool_entities(entry, async_add_entities, _build_entities)
+
+
+def _reported_chlorinator_problems(obj: PoolObject) -> frozenset[str]:
+    """Return chlorinator flag keys the panel actually reports as ON or OFF."""
+    return frozenset(
+        attribute
+        for attribute in CHLORINATOR_PROBLEM_ATTRS
+        if protocol_on_off(obj[attribute]) is not None
+    )
 
 
 # -------------------------------------------------------------------------------------
@@ -237,6 +299,55 @@ class ConnectionBinarySensor(
 
     async def async_update(self) -> None:
         """Keep manual refresh local; this push observer makes no requests."""
+
+
+class AnyAlertBinarySensor(
+    CoordinatorEntity[IntelliCenterCoordinator], BinarySensorEntity
+):
+    """Problem sensor that is on while any controller alert is active."""
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:alert-outline"
+    _attr_should_poll = False
+    _attr_translation_key = "any_alert"
+
+    def __init__(self, coordinator: IntelliCenterCoordinator) -> None:
+        """Subscribe to the coordinator that owns the alert model."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.config_entry.entry_id}_any_alert"
+
+    @property
+    def available(self) -> bool:
+        """Follow the panel connection; a stale alert list is not current."""
+        return bool(self.coordinator.connected)
+
+    @property
+    def is_on(self) -> bool:
+        """Return whether the model currently holds any STATUS alert."""
+        return bool(active_alerts(self.coordinator.model))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the active alert messages and their source details."""
+        return alert_state_attributes(active_alerts(self.coordinator.model))
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Describe the shared IntelliCenter device."""
+        system_info = self.coordinator.system_info
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.coordinator.config_entry.entry_id)},
+            manufacturer="Pentair",
+            model="IntelliCenter",
+            name=system_info.prop_name if system_info else "IntelliCenter",
+            sw_version=system_info.sw_version if system_info else None,
+        )
+
+    async def async_update(self) -> None:
+        """Re-read active alerts without writing anything to the controller."""
+        await self.coordinator.async_refresh_status_alerts()
 
 
 class PoolBinarySensor(PoolEntity, BinarySensorEntity):
@@ -391,6 +502,90 @@ class ChemAlertBinarySensor(PoolEntity, BinarySensorEntity):
     def isUpdated(self, updates: dict[str, dict[str, Any]]) -> bool:
         """Return whether any contributing alarm attribute changed."""
         return self._check_attributes_updated(updates, *self._alert_attributes)
+
+
+class ChlorinatorAlertBinarySensor(PoolEntity, BinarySensorEntity):
+    """Aggregate IntelliChlor problem state.
+
+    On when any reported chlorinator flag is ON, or when a controller STATUS
+    alert names this chlorinator as its parent. No Flow is reported that way.
+    Salt level and chlorinator output are separate entities and are not inputs.
+    """
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:alert-outline"
+    _status_attributes = frozenset({SNAME_ATTR, PARENT_ATTR})
+
+    def __init__(
+        self,
+        coordinator: IntelliCenterCoordinator,
+        pool_object: PoolObject,
+    ) -> None:
+        """Initialize the aggregate chlorinator alert sensor."""
+        super().__init__(
+            coordinator,
+            pool_object,
+            attribute_key=_CHLOR_ALERT_ENTITY_KEY,
+            name="+ Chlorinator Alert",
+        )
+
+    @property
+    def _flag_states(self) -> tuple[tuple[str, bool], ...]:
+        """Return the flags the panel is actually reporting right now."""
+        states: list[tuple[str, bool]] = []
+        for attribute, label, _icon in _CHLORINATOR_PROBLEMS:
+            state = protocol_on_off(self._pool_object[attribute])
+            if state is not None:
+                states.append((label, state))
+        return tuple(states)
+
+    @property
+    def _status_messages(self) -> tuple[str, ...]:
+        """Return messages for STATUS alerts parented to this chlorinator."""
+        return tuple(
+            alert.message
+            for alert in alerts_for_parent(
+                self.coordinator.model, self._pool_object.objnam
+            )
+        )
+
+    def coordinator_update_dependencies(self) -> dict[str, set[str] | None]:
+        """Refresh when any controller alert message or parent changes."""
+        return {
+            obj.objnam: set(self._status_attributes)
+            for obj in self.coordinator.model.get_by_type(STATUS_OBJECT_TYPE)
+        }
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return whether this chlorinator has a flag or a parented alert."""
+        states = self._flag_states
+        if self._status_messages or any(state for _label, state in states):
+            return True
+        if not states:
+            return None
+        return False
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return active flag labels and parented STATUS alert messages."""
+        attributes = super().extra_state_attributes
+        if self.is_on is not None:
+            attributes["active_alerts"] = [
+                label for label, state in self._flag_states if state
+            ] + list(self._status_messages)
+        return attributes
+
+    def isUpdated(self, updates: dict[str, dict[str, Any]]) -> bool:
+        """Return whether a flag or a parented alert changed."""
+        if self._check_attributes_updated(updates, *CHLORINATOR_PROBLEM_ATTRS):
+            return True
+        return any(
+            bool(self._status_attributes & changes.keys())
+            for objnam, changes in updates.items()
+            if objnam in self.coordinator_update_dependencies()
+        )
 
 
 class FirmwareUpdateBinarySensor(PoolEntity, BinarySensorEntity):
